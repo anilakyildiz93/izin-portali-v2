@@ -167,12 +167,131 @@ function normalizeTraining(id, d) {
     updated_at: d.updatedAt && d.updatedAt.toDate ? d.updatedAt.toDate().toISOString() : d.updatedAt
   };
 }
-async function loadAllTrainings() {
+// ---- Okuma kotası koruması: veri önbelleği ----
+// Sayfa her yeniden çizildiğinde (örn. arama kutusuna her harf yazıldığında)
+// tüm koleksiyonu tekrar okumamak için, yüklenen listeler 10 dakika boyunca
+// bellekte tutulur. Herhangi bir yazma/silme işlemi önbelleği otomatik sıfırlar.
+const _fresh = {};
+function isFresh(k) { return !!_fresh[k] && Date.now() - _fresh[k] < 10 * 60 * 1000; }
+function invalidateCaches() { Object.keys(_fresh).forEach(k => delete _fresh[k]); }
+(function hookWrites() {
+  try {
+    const fs = firebase.firestore;
+    const wrap = (proto, names) => {
+      if (!proto) return;
+      names.forEach(n => {
+        const orig = proto[n];
+        if (typeof orig !== 'function') return;
+        proto[n] = function () { if (!(this && typeof this.path === 'string' && this.path.startsWith('summaries/'))) invalidateCaches(); return orig.apply(this, arguments); };
+      });
+    };
+    wrap(fs.WriteBatch && fs.WriteBatch.prototype, ['commit']);
+    wrap(fs.DocumentReference && fs.DocumentReference.prototype, ['set', 'update', 'delete']);
+    wrap(fs.CollectionReference && fs.CollectionReference.prototype, ['add']);
+    const origFetch = window.fetch;
+    window.fetch = function (input) {
+      try { const u = typeof input === 'string' ? input : (input && input.url) || ''; if (u.includes('/api/')) invalidateCaches(); } catch (_) {}
+      return origFetch.apply(this, arguments);
+    };
+  } catch (e) { console.warn('Önbellek kancası kurulamadı:', e.message); }
+})();
+
+// ---- Yönetici ana sayfası özeti ----
+// Eğitim / periyodik kontrol sayıları her sayfa açılışında binlerce kaydı okuyarak
+// değil, tek bir özet belgesinden (summaries/dashboard) okunur. Özet, bu kayıtlar
+// yüklendiğinde veya Excel içe aktarıldığında otomatik güncellenir.
+function summaryPersonKey(rec, empIds) {
+  if (rec.employee_id && empIds.has(rec.employee_id)) return rec.employee_id;
+  const m = findEmployeeByRegistry(rec.registry_number);
+  return m ? m.id : null;
+}
+function computeTrainingSummary() {
+  const empIds = new Set(state.employees.map(e => e.id));
+  const by = {};
+  state.trainings.forEach(t => {
+    const k = summaryPersonKey(t, empIds); if (!k) return;
+    const o = by[k] || (by[k] = { open: false, overdue: false });
+    if (!normalizeKey(t.completion_status || '').includes('tamamlandi')) o.open = true;
+    if (normalizeKey(t.due_status || '').includes('gecen')) o.overdue = true;
+  });
+  const ppl = Object.values(by);
+  return {
+    total: ppl.length,
+    overdue: ppl.filter(o => o.overdue).length,
+    open: ppl.filter(o => o.open && !o.overdue).length,
+    done: ppl.filter(o => !o.open).length
+  };
+}
+function computeCheckSummary() {
+  const empIds = new Set(state.employees.map(e => e.id));
+  const rank = { gecikti: 3, yaklasiyor: 2, tamamlandi: 0 };
+  const by = {};
+  state.periodicChecks.forEach(c => {
+    const k = summaryPersonKey(c, empIds); if (!k) return;
+    const r = rank[c.status] ?? 1;
+    if (by[k] === undefined || r > by[k]) by[k] = r;
+  });
+  const ppl = Object.values(by);
+  return {
+    total: ppl.length,
+    overdue: ppl.filter(r => r === 3).length,
+    soon: ppl.filter(r => r === 2).length,
+    other: ppl.filter(r => r === 1).length,
+    done: ppl.filter(r => r === 0).length
+  };
+}
+async function loadDashSummary() {
+  try {
+    const doc = await db.collection('summaries').doc('dashboard').get();
+    const d = doc.exists ? doc.data() : {};
+    state.dashSummary = {
+      training: d.training || null,
+      check: d.check || null,
+      updated_at: d.updatedAt && d.updatedAt.toDate ? d.updatedAt.toDate().toISOString() : null
+    };
+  } catch (err) {
+    console.error('Özet alınamadı:', err.message);
+    state.dashSummary = state.dashSummary || { training: null, check: null, updated_at: null };
+  }
+}
+async function syncSummary(kind) {
+  try {
+    if (!state.profile || state.profile.role !== 'admin') return;
+    if (!state.employees.length) await loadEmployees();
+    if (!state.employees.length) return;
+    const data = kind === 'training' ? computeTrainingSummary() : computeCheckSummary();
+    const prev = (state.dashSummary || {})[kind];
+    if (prev && JSON.stringify(prev) === JSON.stringify(data)) return;
+    await db.collection('summaries').doc('dashboard').set({
+      [kind]: data,
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+    state.dashSummary = { ...(state.dashSummary || {}), [kind]: data, updated_at: new Date().toISOString() };
+  } catch (err) {
+    console.error('Özet güncellenemedi:', err.message);
+  }
+}
+async function loadYesterdayAbsences() {
+  try {
+    const d = new Date(); d.setDate(d.getDate() - 1);
+    const y = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const snap = await db.collection('absences').where('endDate', '>=', y).get();
+    state.absencesYesterday = snap.docs.map(x => normalizeAbsence(x.id, x.data())).filter(a => a.start_date && a.start_date <= y);
+  } catch (err) {
+    console.error('Dünkü izinler alınamadı:', err.message);
+    state.absencesYesterday = [];
+  }
+}
+
+async function loadAllTrainings(useCache) {
+  if (useCache && isFresh('trainings')) return;
   try {
     const snap = await db.collection('trainings').get();
     state.trainings = snap.docs
       .map(d => normalizeTraining(d.id, d.data()))
       .sort((a, b) => (a.employee_name || '').localeCompare(b.employee_name || '', 'tr'));
+    _fresh.trainings = Date.now();
+    syncSummary('training');
   } catch (err) {
     console.error('Eğitim kayıtları alınamadı:', err.message);
     state.trainings = [];
@@ -218,12 +337,14 @@ async function loadMyReports(uid) {
     state.myReports = [];
   }
 }
-async function loadAllReports() {
+async function loadAllReports(useCache) {
+  if (useCache && isFresh('reports')) return;
   try {
     const snap = await db.collection('reports').get();
     state.allReports = snap.docs
       .map(d => normalizeReport(d.id, d.data()))
       .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    _fresh.reports = Date.now();
   } catch (err) {
     console.error('Bildirimler alınamadı:', err.message);
     state.allReports = [];
@@ -243,12 +364,15 @@ function normalizePeriodicCheck(id, d) {
     updated_at: d.updatedAt && d.updatedAt.toDate ? d.updatedAt.toDate().toISOString() : d.updatedAt
   };
 }
-async function loadAllPeriodicChecks() {
+async function loadAllPeriodicChecks(useCache) {
+  if (useCache && isFresh('checks')) return;
   try {
     const snap = await db.collection('periodicChecks').get();
     state.periodicChecks = snap.docs
       .map(d => normalizePeriodicCheck(d.id, d.data()))
       .sort((a, b) => new Date(a.due_date || 0) - new Date(b.due_date || 0));
+    _fresh.checks = Date.now();
+    syncSummary('check');
   } catch (err) {
     console.error('Periyodik kontroller alınamadı:', err.message);
     state.periodicChecks = [];
@@ -265,12 +389,14 @@ async function loadMyPeriodicChecks(uid) {
     state.myPeriodicChecks = [];
   }
 }
-async function loadAllAbsences() {
+async function loadAllAbsences(useCache) {
+  if (useCache && isFresh('absences')) return;
   try {
     const snap = await db.collection('absences').get();
     state.absences = snap.docs
       .map(d => normalizeAbsence(d.id, d.data()))
       .sort((a, b) => new Date(b.start_date || 0) - new Date(a.start_date || 0));
+    _fresh.absences = Date.now();
   } catch (err) {
     console.error('Devamsızlık kayıtları alınamadı:', err.message);
     state.absences = [];
@@ -730,57 +856,74 @@ function periodicCheckDocId(r) {
 async function handlePeriodicCheckImport() {
   state.periodicCheckImporting = true; render();
   try {
-    await loadAllPeriodicChecks();
-    const existingIds = new Set(state.periodicChecks.map(c => c.id));
+    await loadEmployees(true);
+    await loadAllPeriodicChecks(true);
+    const existing = new Map(state.periodicChecks.map(c => [c.id, c]));
+    const merged = new Map(existing);
     const newIds = new Set();
 
     const rows = state.periodicCheckBulkRows;
-    let addedCount = 0, updatedCount = 0, invalidCount = 0, removedCount = 0;
+    let addedCount = 0, updatedCount = 0, unchangedCount = 0, invalidCount = 0, removedCount = 0;
     const CHUNK = 400;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const batch = db.batch();
-      let batchHasWrites = false;
-      rows.slice(i, i + CHUNK).forEach(r => {
-        const docId = periodicCheckDocId(r);
-        if (!docId) { invalidCount++; return; }
-        const isNew = !existingIds.has(docId);
-        existingIds.add(docId);
-        newIds.add(docId);
-        const match = findEmployeeByRegistry(r.registry_number);
-        const ref = db.collection('periodicChecks').doc(docId);
-        batch.set(ref, {
-          registryNumber: r.registry_number,
-          employeeId: match ? match.id : null,
-          employeeName: r.employee_name || (match ? `${match.first_name} ${match.last_name}` : ''),
-          department: r.department || (match ? match.department : ''),
-          checkType: r.check_type,
-          dueDate: r.due_date || '',
-          status: r.status || 'yaklasiyor',
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-          ...(isNew ? { createdAt: firebase.firestore.FieldValue.serverTimestamp() } : {})
-        }, { merge: true });
-        batchHasWrites = true;
-        if (isNew) addedCount++; else updatedCount++;
-      });
-      if (batchHasWrites) await batch.commit();
+    let batch = db.batch(), pending = 0;
+    const flush = async () => { if (pending > 0) { await batch.commit(); batch = db.batch(); pending = 0; } };
+    for (const r of rows) {
+      const docId = periodicCheckDocId(r);
+      if (!docId) { invalidCount++; continue; }
+      if (newIds.has(docId)) continue;
+      newIds.add(docId);
+      const match = findEmployeeByRegistry(r.registry_number);
+      const next = {
+        id: docId,
+        registry_number: r.registry_number,
+        employee_id: match ? match.id : null,
+        employee_name: r.employee_name || (match ? `${match.first_name} ${match.last_name}` : ''),
+        department: r.department || (match ? match.department : ''),
+        check_type: r.check_type,
+        due_date: r.due_date || '',
+        status: r.status || 'yaklasiyor'
+      };
+      const old = existing.get(docId);
+      const same = old && ['registry_number', 'employee_id', 'employee_name', 'department', 'check_type', 'due_date', 'status']
+        .every(k => (old[k] ?? '') === (next[k] ?? ''));
+      if (same) { unchangedCount++; continue; }
+      batch.set(db.collection('periodicChecks').doc(docId), {
+        registryNumber: next.registry_number,
+        employeeId: next.employee_id,
+        employeeName: next.employee_name,
+        department: next.department,
+        checkType: next.check_type,
+        dueDate: next.due_date,
+        status: next.status,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        ...(old ? {} : { createdAt: firebase.firestore.FieldValue.serverTimestamp() })
+      }, { merge: true });
+      merged.set(docId, { ...(old || {}), ...next });
+      pending++;
+      if (old) updatedCount++; else addedCount++;
+      if (pending >= CHUNK) await flush();
     }
+    await flush();
     // Yüklenen dosyadaki kontrol türü/türleri için, yeni Excel'de olmayan eski
-    // kayıtları sil. Diğer türlere (örn. diğer Excel'den yüklenenlere) dokunulmaz.
+    // kayıtları sil. Diğer türlere dokunulmaz.
     if (newIds.size > 0) {
       const uploadedTypes = new Set(rows.map(r => r.check_type));
-      const stale = state.periodicChecks.filter(c => uploadedTypes.has(c.check_type) && !newIds.has(c.id));
-      for (let i = 0; i < stale.length; i += CHUNK) {
-        const batch = db.batch();
-        stale.slice(i, i + CHUNK).forEach(c => batch.delete(db.collection('periodicChecks').doc(c.id)));
-        await batch.commit();
-        removedCount += Math.min(CHUNK, stale.length - i);
+      for (const [id, c] of existing) {
+        if (!uploadedTypes.has(c.check_type) || newIds.has(id)) continue;
+        batch.delete(db.collection('periodicChecks').doc(id));
+        merged.delete(id);
+        pending++; removedCount++;
+        if (pending >= CHUNK) await flush();
       }
+      await flush();
     }
-    state.periodicCheckBulkResults = { addedCount, updatedCount, invalidCount, removedCount, total: rows.length };
+    state.periodicChecks = [...merged.values()].sort((a, b) => new Date(a.due_date || 0) - new Date(b.due_date || 0));
+    _fresh.checks = Date.now();
+    await syncSummary('check');
+    state.periodicCheckBulkResults = { addedCount, updatedCount, unchangedCount, invalidCount, removedCount, total: rows.length };
     state.periodicCheckBulkRows = [];
     state.periodicCheckBulkFileName = '';
     state.periodicCheckBulkSheets = [];
-    await loadAllPeriodicChecks();
   } catch (err) {
     state.periodicCheckBulkResults = { addedCount: 0, updatedCount: 0, invalidCount: 0, total: state.periodicCheckBulkRows.length, error: err.message };
   } finally {
@@ -855,12 +998,14 @@ async function resolveEmailFromRegistryNumber(registryNumber) {
   }
 }
 
-async function loadEmployees() {
+async function loadEmployees(useCache) {
+  if (useCache && isFresh('employees') && state.employees.length) return true;
   try {
     const snap = await db.collection('profiles').where('role', '==', 'employee').get();
     state.employees = snap.docs
       .map(d => normalizeProfile(d.id, d.data()))
       .sort((a, b) => (a.first_name || '').localeCompare(b.first_name || ''));
+    _fresh.employees = Date.now();
     return true;
   } catch (err) {
     console.error('Çalışanlar alınamadı:', err.message);
@@ -941,11 +1086,11 @@ async function render() {
   } else if (route === '#/admin') {
     title = 'Genel Bakış';
     subtitle = 'Yönetici Paneli';
-    await Promise.all([loadEmployees(), loadAnnouncements(), loadAllTrainings(), loadAllPeriodicChecks(), loadAllReports(), loadAllAbsences()]);
+    await Promise.all([loadEmployees(true), loadAnnouncements(), loadDashSummary(), loadAllReports(true), loadYesterdayAbsences()]);
     content = adminDashboardView();
   } else if (route === '#/admin/employees') {
     title = 'Çalışanlar';
-    await loadEmployees();
+    await loadEmployees(true);
     subtitle = `${state.employees.length} kayıtlı çalışan`;
     content = adminEmployeesView();
   } else if (route === '#/admin/import') {
@@ -995,22 +1140,22 @@ async function render() {
     content = adminAnnouncementsView();
   } else if (route === '#/admin/reports') {
     title = 'Bildirimler';
-    await loadAllReports();
+    await loadAllReports(true);
     subtitle = `${state.allReports.length} bildirim`;
     content = adminReportsView();
   } else if (route === '#/admin/periodic-checks') {
     title = 'Periyodik Kontroller';
-    await Promise.all([loadEmployees(), loadAllPeriodicChecks()]);
+    await Promise.all([loadEmployees(true), loadAllPeriodicChecks(true)]);
     subtitle = `${state.periodicChecks.length} kayıtlı kontrol`;
     content = adminPeriodicChecksView();
   } else if (route === '#/admin/absences') {
     title = 'Devamsızlık / İzin Kayıtları';
-    await Promise.all([loadEmployees(), loadAllAbsences()]);
+    await Promise.all([loadEmployees(true), loadAllAbsences(true)]);
     subtitle = `${state.absences.length} kayıt`;
     content = adminAbsencesView();
   } else if (route === '#/admin/trainings') {
     title = 'Eğitim Kayıtları';
-    await Promise.all([loadEmployees(), loadAllTrainings()]);
+    await Promise.all([loadEmployees(true), loadAllTrainings(true)]);
     subtitle = `${state.trainings.length} kayıt`;
     content = adminTrainingsView();
   } else {
@@ -1864,6 +2009,7 @@ function adminPeriodicChecksView() {
           ? `${state.periodicCheckBulkResults.reconciled} kayıt çalışana bağlandı${state.periodicCheckBulkResults.unmatchedTotal - state.periodicCheckBulkResults.reconciled > 0 ? ` (${state.periodicCheckBulkResults.unmatchedTotal - state.periodicCheckBulkResults.reconciled} kayıt için sistemde bu sicil numarasıyla eşleşen bir çalışan bulunamadı).` : '.'}`
           : `${state.periodicCheckBulkResults.addedCount} yeni kayıt eklendi` +
             (state.periodicCheckBulkResults.updatedCount ? `, ${state.periodicCheckBulkResults.updatedCount} kayıt güncellendi` : '') +
+            (state.periodicCheckBulkResults.unchangedCount ? `, ${state.periodicCheckBulkResults.unchangedCount} kayıt aynı olduğu için dokunulmadı` : '') +
             (state.periodicCheckBulkResults.removedCount ? `, ${state.periodicCheckBulkResults.removedCount} eski kayıt silindi` : '') +
             (state.periodicCheckBulkResults.invalidCount ? `, ${state.periodicCheckBulkResults.invalidCount} satır eksik bilgi nedeniyle atlandı` : '') + '.'}
       </div>` : ''}
@@ -1982,10 +2128,10 @@ function adminDashboardView() {
   const todayStr = localIso(new Date());
   const yDate = new Date(); yDate.setDate(yDate.getDate() - 1);
   const yesterdayStr = localIso(yDate);
-  const onLeaveToday = state.absences.filter(a => a.start_date && a.start_date <= todayStr && (a.end_date || a.start_date) >= todayStr);
+  const onLeaveToday = (state.absencesYesterday || []).filter(a => a.start_date && a.start_date <= todayStr && (a.end_date || a.start_date) >= todayStr);
   // Dün izinli/istirahatli olanlar: sadece panelde kayıtlı çalışanlar, kişi bazında (aynı kişi tek sayılır)
   const yEmpMap = {};
-  state.absences.forEach(a => {
+  (state.absencesYesterday || []).forEach(a => {
     if (!(a.start_date && a.start_date <= yesterdayStr && (a.end_date || a.start_date) >= yesterdayStr)) return;
     const emp = (a.employee_id && employees.find(e => e.id === a.employee_id)) || findEmployeeByRegistry(a.registry_number);
     if (!emp) return;
@@ -1996,41 +2142,14 @@ function adminDashboardView() {
   const sickCount = employees.filter(e => e.on_sick_leave).length;
   const flexNegative = employees.filter(e => (e.flex_time_balance ?? 0) < 0).length;
 
-  // Sadece bu panelde kayıtlı çalışanlar ve KİŞİ bazında sayım:
-  // kayıt, panelde bir çalışanla (employee_id veya sicil no ile) eşleşmiyorsa sayılmaz.
-  const empIds = new Set(employees.map(e => e.id));
-  const personKey = (rec) => {
-    if (rec.employee_id && empIds.has(rec.employee_id)) return rec.employee_id;
-    const m = findEmployeeByRegistry(rec.registry_number);
-    return m ? m.id : null;
-  };
-  const trByPerson = {};
-  state.trainings.forEach(t => {
-    const k = personKey(t); if (!k) return;
-    const o = trByPerson[k] || (trByPerson[k] = { open: false, overdue: false });
-    if (!normalizeKey(t.completion_status || '').includes('tamamlandi')) o.open = true;
-    if (normalizeKey(t.due_status || '').includes('gecen')) o.overdue = true;
-  });
-  const trPeople = Object.values(trByPerson);
-  const trTotal = trPeople.length;
-  const trOverdue = trPeople.filter(o => o.overdue).length;
-  const trOpen = trPeople.filter(o => o.open && !o.overdue).length;
-  const trDone = trPeople.filter(o => !o.open).length;
+  // Eğitim / periyodik kontrol sayıları: sadece bu panelde kayıtlı çalışanlar, KİŞİ bazında.
+  // Tek bir özet belgesinden okunur (binlerce kaydı her seferinde okumamak için).
+  const ds = state.dashSummary || {};
+  const ts = ds.training, cs = ds.check;
+  const trTotal = ts ? ts.total : 0, trDone = ts ? ts.done : 0, trOpen = ts ? ts.open : 0, trOverdue = ts ? ts.overdue : 0;
   const trPct = trTotal > 0 ? Math.round((trDone / trTotal) * 100) : 0;
-
-  const chRank = { gecikti: 3, yaklasiyor: 2, tamamlandi: 0 };
-  const chByPerson = {};
-  state.periodicChecks.forEach(c => {
-    const k = personKey(c); if (!k) return;
-    const r = chRank[c.status] ?? 1;
-    if (chByPerson[k] === undefined || r > chByPerson[k]) chByPerson[k] = r;
-  });
-  const chPeople = Object.values(chByPerson);
-  const chTotal = chPeople.length;
-  const chOverdue = chPeople.filter(r => r === 3).length;
-  const chSoon = chPeople.filter(r => r === 2).length;
-  const chOther = chPeople.filter(r => r === 1).length;
-  const chDone = chPeople.filter(r => r === 0).length;
+  const chTotal = cs ? cs.total : 0, chOverdue = cs ? cs.overdue : 0, chSoon = cs ? cs.soon : 0, chOther = cs ? cs.other : 0, chDone = cs ? cs.done : 0;
+  const summaryAge = ds.updated_at ? fmtDate(ds.updated_at) : null;
 
   const reports = state.allReports;
   const repNew = reports.filter(r => r.status === 'yeni').length;
@@ -2154,7 +2273,11 @@ function adminDashboardView() {
     ${countTile('Süresi Geçmiş Eğitimi Olan', 'graduation-cap', trOverdue, `kişi · ${trOpen + trOverdue} kişide eksik eğitim var`, 'gold', '#/admin/trainings')}
   </div>
 
-  <div class="mt-4 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+  <div class="mt-6 mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-800/55 dark:text-sand-100/50">
+    <span>${summaryAge ? `Eğitim ve periyodik kontrol özeti son güncelleme: ${escapeHtml(summaryAge)}. Excel yüklediğinizde otomatik güncellenir.` : 'Eğitim ve periyodik kontrol özeti henüz oluşturulmadı.'}</span>
+    <button data-action="refresh-summary" ${state.summaryRefreshing ? 'disabled' : ''} class="rounded-lg border border-black/10 dark:border-white/10 px-3 py-1.5 font-medium hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50">${state.summaryRefreshing ? 'Yenileniyor…' : 'Özeti Yenile'}</button>
+  </div>
+  <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
     ${trainingCard}
     ${checkCard}
     ${reportsCard}
@@ -2706,56 +2829,74 @@ function trainingDocId(r) {
 async function handleTrainingImport() {
   state.trainingImporting = true; render();
   try {
-    await loadAllTrainings();
-    const existingIds = new Set(state.trainings.map(t => t.id));
+    await loadEmployees(true);
+    await loadAllTrainings(true);
+    const existing = new Map(state.trainings.map(t => [t.id, t]));
     const newIds = new Set();
+    const merged = new Map(existing);
 
     const rows = state.trainingBulkRows;
-    let addedCount = 0, updatedCount = 0, invalidCount = 0, removedCount = 0;
+    let addedCount = 0, updatedCount = 0, unchangedCount = 0, invalidCount = 0, removedCount = 0;
     const CHUNK = 400;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const batch = db.batch();
-      let batchHasWrites = false;
-      rows.slice(i, i + CHUNK).forEach(r => {
-        const docId = trainingDocId(r);
-        if (!docId) { invalidCount++; return; }
-        const isNew = !existingIds.has(docId);
-        existingIds.add(docId);
-        newIds.add(docId);
-        const match = findEmployeeByRegistry(r.registry_number);
-        const ref = db.collection('trainings').doc(docId);
-        batch.set(ref, {
-          registryNumber: r.registry_number,
-          employeeId: match ? match.id : null,
-          employeeName: r.employee_name || (match ? `${match.first_name} ${match.last_name}` : ''),
-          trainingName: r.training_name || '',
-          completionStatus: r.completion_status || '',
-          assignedDate: r.assigned_date || '',
-          dueStatus: r.due_status || '',
-          incompleteDays: r.incomplete_days !== undefined && r.incomplete_days !== '' ? Number(r.incomplete_days) : null,
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-          ...(isNew ? { createdAt: firebase.firestore.FieldValue.serverTimestamp() } : {})
-        }, { merge: true });
-        batchHasWrites = true;
-        if (isNew) addedCount++; else updatedCount++;
-      });
-      if (batchHasWrites) await batch.commit();
+    let batch = db.batch(), pending = 0;
+    const flush = async () => { if (pending > 0) { await batch.commit(); batch = db.batch(); pending = 0; } };
+    for (const r of rows) {
+      const docId = trainingDocId(r);
+      if (!docId) { invalidCount++; continue; }
+      if (newIds.has(docId)) continue;
+      newIds.add(docId);
+      const match = findEmployeeByRegistry(r.registry_number);
+      const next = {
+        id: docId,
+        registry_number: r.registry_number,
+        employee_id: match ? match.id : null,
+        employee_name: r.employee_name || (match ? `${match.first_name} ${match.last_name}` : ''),
+        training_name: r.training_name || '',
+        completion_status: r.completion_status || '',
+        assigned_date: r.assigned_date || '',
+        due_status: r.due_status || '',
+        incomplete_days: r.incomplete_days !== undefined && r.incomplete_days !== '' ? Number(r.incomplete_days) : null
+      };
+      const old = existing.get(docId);
+      const same = old && ['registry_number', 'employee_id', 'employee_name', 'training_name', 'completion_status', 'assigned_date', 'due_status', 'incomplete_days']
+        .every(k => (old[k] ?? null) === (next[k] ?? null) || (old[k] === '' && next[k] === null));
+      if (same) { unchangedCount++; continue; }
+      batch.set(db.collection('trainings').doc(docId), {
+        registryNumber: next.registry_number,
+        employeeId: next.employee_id,
+        employeeName: next.employee_name,
+        trainingName: next.training_name,
+        completionStatus: next.completion_status,
+        assignedDate: next.assigned_date,
+        dueStatus: next.due_status,
+        incompleteDays: next.incomplete_days,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        ...(old ? {} : { createdAt: firebase.firestore.FieldValue.serverTimestamp() })
+      }, { merge: true });
+      merged.set(docId, { ...(old || {}), ...next });
+      pending++;
+      if (old) updatedCount++; else addedCount++;
+      if (pending >= CHUNK) await flush();
     }
+    await flush();
     // Yeni Excel'de olmayan eski eğitim kayıtlarını sil (Excel = tek doğru kaynak).
     // Yeni dosyadan hiç geçerli satır çıkmadıysa güvenlik için hiçbir şey silinmez.
     if (newIds.size > 0) {
-      const stale = state.trainings.filter(t => !newIds.has(t.id));
-      for (let i = 0; i < stale.length; i += CHUNK) {
-        const batch = db.batch();
-        stale.slice(i, i + CHUNK).forEach(t => batch.delete(db.collection('trainings').doc(t.id)));
-        await batch.commit();
-        removedCount += Math.min(CHUNK, stale.length - i);
+      for (const id of existing.keys()) {
+        if (newIds.has(id)) continue;
+        batch.delete(db.collection('trainings').doc(id));
+        merged.delete(id);
+        pending++; removedCount++;
+        if (pending >= CHUNK) await flush();
       }
+      await flush();
     }
-    state.trainingBulkResults = { addedCount, updatedCount, invalidCount, removedCount, total: rows.length };
+    state.trainings = [...merged.values()].sort((a, b) => (a.employee_name || '').localeCompare(b.employee_name || '', 'tr'));
+    _fresh.trainings = Date.now();
+    await syncSummary('training');
+    state.trainingBulkResults = { addedCount, updatedCount, unchangedCount, invalidCount, removedCount, total: rows.length };
     state.trainingBulkRows = [];
     state.trainingBulkFileName = '';
-    await loadAllTrainings();
   } catch (err) {
     state.trainingBulkResults = { addedCount: 0, updatedCount: 0, invalidCount: 0, total: state.trainingBulkRows.length, error: err.message };
   } finally {
@@ -3044,6 +3185,7 @@ function adminTrainingsView() {
             ? `${state.trainingBulkResults.reconciled} kayıt çalışana bağlandı${state.trainingBulkResults.unmatchedTotal - state.trainingBulkResults.reconciled > 0 ? ` (${state.trainingBulkResults.unmatchedTotal - state.trainingBulkResults.reconciled} kayıt için sistemde bu sicil numarasıyla eşleşen bir çalışan bulunamadı).` : '.'}`
             : `${state.trainingBulkResults.addedCount} yeni kayıt eklendi` +
               (state.trainingBulkResults.updatedCount ? `, ${state.trainingBulkResults.updatedCount} kayıt güncellendi` : '') +
+              (state.trainingBulkResults.unchangedCount ? `, ${state.trainingBulkResults.unchangedCount} kayıt aynı olduğu için dokunulmadı` : '') +
               (state.trainingBulkResults.removedCount ? `, ${state.trainingBulkResults.removedCount} eski kayıt silindi` : '') +
               (state.trainingBulkResults.invalidCount ? `, ${state.trainingBulkResults.invalidCount} satır eksik bilgi nedeniyle atlandı` : '') + '.'}
         </div>` : ''}
@@ -3707,7 +3849,10 @@ document.addEventListener('click', async (e) => {
     case 'delete-periodic-check': {
       if (confirm('Bu periyodik kontrolü silmek istediğinize emin misiniz?')) {
         await db.collection('periodicChecks').doc(el.dataset.id).delete();
-        await loadAllPeriodicChecks(); render();
+        state.periodicChecks = state.periodicChecks.filter(c => c.id !== el.dataset.id);
+        _fresh.checks = Date.now();
+        syncSummary('check');
+        render();
       }
       break;
     }
@@ -3723,8 +3868,16 @@ document.addEventListener('click', async (e) => {
     case 'delete-absence': {
       if (confirm('Bu devamsızlık/izin kaydını silmek istediğinize emin misiniz?')) {
         await db.collection('absences').doc(el.dataset.id).delete();
-        await loadAllAbsences(); render();
+        state.absences = state.absences.filter(a => a.id !== el.dataset.id);
+        _fresh.absences = Date.now();
+        render();
       }
+      break;
+    }
+    case 'refresh-summary': {
+      state.summaryRefreshing = true; render();
+      try { await loadEmployees(); await Promise.all([loadAllTrainings(), loadAllPeriodicChecks()]); await loadDashSummary(); }
+      finally { state.summaryRefreshing = false; render(); }
       break;
     }
     case 'import-trainings': await handleTrainingImport(); break;
@@ -3734,7 +3887,10 @@ document.addEventListener('click', async (e) => {
     case 'delete-training': {
       if (confirm('Bu eğitim kaydını silmek istediğinize emin misiniz?')) {
         await db.collection('trainings').doc(el.dataset.id).delete();
-        await loadAllTrainings(); render();
+        state.trainings = state.trainings.filter(t => t.id !== el.dataset.id);
+        _fresh.trainings = Date.now();
+        syncSummary('training');
+        render();
       }
       break;
     }
